@@ -73,7 +73,14 @@ local function pauseProviders(pause)
         elseif name == 'qbx_weathersync' or name == 'qb-weathersync' then
             TriggerEvent(pause and 'qb-weathersync:client:DisableSync' or 'qb-weathersync:client:EnableSync')
         elseif name == 'cd_easytime' then
-            TriggerEvent('cd_easytime:PauseSync', pause)
+            -- Paused without an hour, cd_easytime holds its own night time and
+            -- fights the override every tick: the screen flips between the two.
+            if pause then
+                TriggerEvent('cd_easytime:PauseSync', true, localOverride and localOverride.hour or 12,
+                    localOverride and localOverride.weather or 'EXTRASUNNY')
+            else
+                TriggerEvent('cd_easytime:PauseSync', false)
+            end
         elseif name == 'vSync' then
             TriggerEvent('vSync:toggle', pause)
         elseif name == 'weathersync' then

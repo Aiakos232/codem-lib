@@ -12,7 +12,14 @@
         Target.removeZone(id) ...
 
     Provider: LibConfig.Target.provider or the consumer's Config.Target,
-    'auto' picks ox_target first, then qb-target.
+    'auto' picks ox_target first, then qb-target. With 'auto' the provider is
+    bound as soon as one starts, so a target resource that comes up after the
+    consumer is still picked up.
+
+    Target.onReady(fn) runs fn whenever the provider becomes usable later than
+    the consumer's own start, or restarts (which wipes every zone it held).
+    Rebuild zones there; fn is not called for a provider already bound when
+    it is registered.
 ]]
 
 -- Pull the lib config into this context if the consumer did not load it.
@@ -24,24 +31,23 @@ if type(LibConfig) ~= 'table' then
     end
 end
 
-local FW_TARGET = (type(LibConfig) == 'table' and LibConfig.Target and LibConfig.Target.provider)
+local WANTED = (type(LibConfig) == 'table' and LibConfig.Target and LibConfig.Target.provider)
     or (type(Config) == 'table' and Config.Target)
     or 'auto'
-if FW_TARGET == 'auto' then
-    if GetResourceState('ox_target') == 'started' then
-        FW_TARGET = 'ox_target'
-    elseif GetResourceState('qb-target') == 'started' then
-        FW_TARGET = 'qb-target'
-    end
-end
 
 Target = Target or {}
+
+local readyCallbacks = {}
+
+function Target.onReady(fn)
+    if type(fn) == 'function' then readyCallbacks[#readyCallbacks + 1] = fn end
+end
 
 --------------------------------------------------------------------------------
 -- ox_target — straight proxy (the API contract is ox_target's own)
 --------------------------------------------------------------------------------
 
-if FW_TARGET == 'ox_target' then
+local function bindOx()
     local ox_target = exports.ox_target
 
     function Target.removeZone(zoneId) ox_target:removeZone(zoneId) end
@@ -60,18 +66,11 @@ if FW_TARGET == 'ox_target' then
     function Target.addModel(models, options) ox_target:addModel(models, options) end
     function Target.removeModel(models, optionNames) ox_target:removeModel(models, optionNames) end
     function Target.disableTargeting(disable) ox_target:disableTargeting(disable) end
-
-    return
 end
 
 --------------------------------------------------------------------------------
 -- qb-target — ox-shaped payloads converted to qb-target's format
 --------------------------------------------------------------------------------
-
-if FW_TARGET ~= 'qb-target' then
-    print('[codem-lib] Target: no target provider running (ox_target / qb-target) - set LibConfig.Target.provider')
-    return
-end
 
 local qb_target = exports['qb-target']
 
@@ -212,59 +211,6 @@ local function convertOptionsFromOxTarget(payload)
     return options
 end
 
-function Target.removeZone(zoneId)
-    qb_target:RemoveZone(zoneId)
-end
-
-function Target.addBoxZone(payload)
-    local sizeZ = payload.size.z / 2.0
-    local minZ, maxZ = (payload.coords.z - sizeZ), (payload.coords.z + sizeZ)
-
-    qb_target:AddBoxZone(payload.name, payload.coords, payload.size.x, payload.size.y, {
-        name = payload.name,
-        heading = payload.rotation or 0,
-        debugPoly = payload.debug,
-        minZ = minZ,
-        maxZ = maxZ,
-    }, {
-        options = convertOptionsFromOxTarget(payload),
-        distance = 2.5,
-    })
-
-    return payload.name
-end
-
-function Target.addSphereZone(payload)
-    local size = payload.radius / 2.0
-    local minZ, maxZ = (payload.coords.z - size), (payload.coords.z + size)
-
-    qb_target:AddBoxZone(payload.name, payload.coords, size, size, {
-        name = payload.name,
-        heading = 0,
-        debugPoly = payload.debug,
-        minZ = minZ,
-        maxZ = maxZ,
-    }, {
-        options = convertOptionsFromOxTarget(payload),
-        distance = 2.5,
-    })
-
-    return payload.name
-end
-
-function Target.addLocalEntity(entities, options)
-    qb_target:AddTargetEntity(entities, {
-        options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
-        distance = 2.5,
-    })
-end
-
-function Target.removeLocalEntity(entities, optionNames)
-    local labels = labelsFor(optionNames)
-    if #labels == 0 then return end
-    qb_target:RemoveTargetEntity(entities, labels)
-end
-
 local function netIdsToEntities(netIds)
     local entities = {}
     if type(netIds) ~= 'table' then
@@ -277,71 +223,179 @@ local function netIdsToEntities(netIds)
     return entities
 end
 
-function Target.addEntity(netIds, options)
-    qb_target:AddTargetEntity(netIdsToEntities(netIds), {
-        options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
-        distance = 2.5,
-    })
+local function bindQb()
+    function Target.removeZone(zoneId)
+        qb_target:RemoveZone(zoneId)
+    end
+
+    function Target.addBoxZone(payload)
+        local sizeZ = payload.size.z / 2.0
+        local minZ, maxZ = (payload.coords.z - sizeZ), (payload.coords.z + sizeZ)
+
+        qb_target:AddBoxZone(payload.name, payload.coords, payload.size.x, payload.size.y, {
+            name = payload.name,
+            heading = payload.rotation or 0,
+            debugPoly = payload.debug,
+            minZ = minZ,
+            maxZ = maxZ,
+        }, {
+            options = convertOptionsFromOxTarget(payload),
+            distance = 2.5,
+        })
+
+        return payload.name
+    end
+
+    function Target.addSphereZone(payload)
+        local size = payload.radius / 2.0
+        local minZ, maxZ = (payload.coords.z - size), (payload.coords.z + size)
+
+        qb_target:AddBoxZone(payload.name, payload.coords, size, size, {
+            name = payload.name,
+            heading = 0,
+            debugPoly = payload.debug,
+            minZ = minZ,
+            maxZ = maxZ,
+        }, {
+            options = convertOptionsFromOxTarget(payload),
+            distance = 2.5,
+        })
+
+        return payload.name
+    end
+
+    function Target.addLocalEntity(entities, options)
+        qb_target:AddTargetEntity(entities, {
+            options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
+            distance = 2.5,
+        })
+    end
+
+    function Target.removeLocalEntity(entities, optionNames)
+        local labels = labelsFor(optionNames)
+        if #labels == 0 then return end
+        qb_target:RemoveTargetEntity(entities, labels)
+    end
+
+    function Target.addEntity(netIds, options)
+        qb_target:AddTargetEntity(netIdsToEntities(netIds), {
+            options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
+            distance = 2.5,
+        })
+    end
+
+    function Target.removeEntity(netIds, optionNames)
+        local labels = labelsFor(optionNames)
+        if #labels == 0 then return end
+        qb_target:RemoveTargetEntity(netIdsToEntities(netIds), labels)
+    end
+
+    function Target.addGlobalPed(options)
+        qb_target:AddGlobalPed({
+            options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
+            distance = 2.5,
+        })
+    end
+
+    function Target.removeGlobalPed(optionNames)
+        local labels = labelsFor(optionNames)
+        if #labels == 0 then return end
+        qb_target:RemoveGlobalPed(labels)
+    end
+
+    function Target.addGlobalPlayer(options)
+        qb_target:AddGlobalPlayer({
+            options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
+            distance = 2.5,
+        })
+    end
+
+    function Target.removeGlobalPlayer(optionNames)
+        local labels = labelsFor(optionNames)
+        if #labels == 0 then return end
+        qb_target:RemoveGlobalPlayer(labels)
+    end
+
+    function Target.addGlobalVehicle(options)
+        qb_target:AddGlobalVehicle({
+            options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
+            distance = 2.5,
+        })
+    end
+
+    function Target.removeGlobalVehicle(optionNames)
+        local labels = labelsFor(optionNames)
+        if #labels == 0 then return end
+        qb_target:RemoveGlobalVehicle(labels)
+    end
+
+    function Target.addModel(models, options)
+        qb_target:AddTargetModel(models, {
+            options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
+            distance = 2.5,
+        })
+    end
+
+    function Target.removeModel(models, optionNames)
+        local labels = labelsFor(optionNames)
+        if #labels == 0 then return end
+        qb_target:RemoveTargetModel(models, labels)
+    end
+
+    function Target.disableTargeting(disable)
+        qb_target:AllowTargeting(not disable)
+    end
 end
 
-function Target.removeEntity(netIds, optionNames)
-    local labels = labelsFor(optionNames)
-    if #labels == 0 then return end
-    qb_target:RemoveTargetEntity(netIdsToEntities(netIds), labels)
+--------------------------------------------------------------------------------
+-- Provider binding
+--------------------------------------------------------------------------------
+
+local BINDERS = { ['ox_target'] = bindOx, ['qb-target'] = bindQb }
+local bound
+
+local function notifyReady()
+    for i = 1, #readyCallbacks do
+        CreateThread(readyCallbacks[i])
+    end
 end
 
-function Target.addGlobalPed(options)
-    qb_target:AddGlobalPed({
-        options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
-        distance = 2.5,
-    })
+local function bind(provider)
+    bound = provider
+    BINDERS[provider]()
 end
 
-function Target.removeGlobalPed(optionNames)
-    local labels = labelsFor(optionNames)
-    if #labels == 0 then return end
-    qb_target:RemoveGlobalPed(labels)
+local function firstStarted()
+    if GetResourceState('ox_target') == 'started' then return 'ox_target' end
+    if GetResourceState('qb-target') == 'started' then return 'qb-target' end
+    return nil
 end
 
-function Target.addGlobalPlayer(options)
-    qb_target:AddGlobalPlayer({
-        options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
-        distance = 2.5,
-    })
+if WANTED == 'auto' then
+    local provider = firstStarted()
+    if provider then bind(provider) end
+elseif BINDERS[WANTED] then
+    bind(WANTED)
+else
+    print(('[codem-lib] Target: unknown provider %s - use ox_target, qb-target or auto'):format(tostring(WANTED)))
 end
 
-function Target.removeGlobalPlayer(optionNames)
-    local labels = labelsFor(optionNames)
-    if #labels == 0 then return end
-    qb_target:RemoveGlobalPlayer(labels)
-end
+-- A provider that starts after the consumer (start order), or restarts and drops
+-- every zone, is bound here and the consumer is told to rebuild.
+AddEventHandler('onClientResourceStart', function(resource)
+    if not BINDERS[resource] then return end
+    if bound == resource then
+        notifyReady()
+    elseif not bound and (WANTED == 'auto' or WANTED == resource) then
+        bind(resource)
+        notifyReady()
+    end
+end)
 
-function Target.addGlobalVehicle(options)
-    qb_target:AddGlobalVehicle({
-        options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
-        distance = 2.5,
-    })
-end
-
-function Target.removeGlobalVehicle(optionNames)
-    local labels = labelsFor(optionNames)
-    if #labels == 0 then return end
-    qb_target:RemoveGlobalVehicle(labels)
-end
-
-function Target.addModel(models, options)
-    qb_target:AddTargetModel(models, {
-        options = convertOptionsFromOxTarget({ name = generateUUID(), options = options }),
-        distance = 2.5,
-    })
-end
-
-function Target.removeModel(models, optionNames)
-    local labels = labelsFor(optionNames)
-    if #labels == 0 then return end
-    qb_target:RemoveTargetModel(models, labels)
-end
-
-function Target.disableTargeting(disable)
-    qb_target:AllowTargeting(not disable)
+if not bound and WANTED == 'auto' then
+    SetTimeout(10000, function()
+        if not bound then
+            print('[codem-lib] Target: no target provider running (ox_target / qb-target) - set LibConfig.Target.provider')
+        end
+    end)
 end
